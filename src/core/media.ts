@@ -1,9 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
-import { downloadMediaMessage, type WAMessage } from "@whiskeysockets/baileys";
+import {
+  downloadMediaMessage,
+  type AnyMessageContent,
+  type WAMessage,
+  type WASocket,
+} from "@whiskeysockets/baileys";
 import { PATHS } from "../config/env.js";
 import { LIMITS } from "../config/constants.js";
 import { logger } from "../utils/logger.js";
+import { extractMessageContent } from "./whatsapp/message-parser.js";
+
+export type OutboundMediaType = "image" | "video" | "audio" | "document" | "sticker";
 
 export interface SaveMediaBufferOptions {
   chatJid: string;
@@ -22,14 +30,29 @@ export interface SavedMediaResult {
   base64Url?: string;
 }
 
+const MIME_EXTENSIONS: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/jpg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "audio/ogg": "ogg",
+  "audio/mpeg": "mp3",
+  "audio/mp4": "m4a",
+  "audio/aac": "aac",
+  "video/mp4": "mp4",
+  "video/3gpp": "3gp",
+  "application/pdf": "pdf",
+  "application/zip": "zip",
+  "text/plain": "txt",
+};
+
 export class MediaManager {
-  private mediaDir: string;
+  private readonly mediaDir: string;
 
   constructor(mediaDir: string = PATHS.MEDIA_DIR) {
     this.mediaDir = path.resolve(mediaDir);
-    if (!fs.existsSync(this.mediaDir)) {
-      fs.mkdirSync(this.mediaDir, { recursive: true });
-    }
+    fs.mkdirSync(this.mediaDir, { recursive: true });
   }
 
   /**
@@ -53,13 +76,10 @@ export class MediaManager {
       throw new Error("Invalid target directory: Path traversal attempt detected");
     }
 
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
+    fs.mkdirSync(targetDir, { recursive: true });
 
     const cleanExt = extension.replace(/[^\w]/g, "");
-    const fileName = `${sanitizedMsgId}.${cleanExt}`;
-    const targetPath = path.resolve(targetDir, fileName);
+    const targetPath = path.resolve(targetDir, `${sanitizedMsgId}.${cleanExt}`);
 
     if (!targetPath.startsWith(this.mediaDir)) {
       throw new Error("Invalid file path: Path traversal attempt detected");
@@ -102,99 +122,64 @@ export class MediaManager {
    */
   async downloadAndSaveMedia(
     msg: WAMessage,
-    sock: any,
-    includeBase64: boolean = false
+    sock?: Pick<WASocket, "updateMediaMessage"> | null,
+    includeBase64 = false
   ): Promise<SavedMediaResult> {
     const chatJid = msg.key.remoteJid || "unknown";
     const messageId = msg.key.id || `msg-${Date.now()}`;
 
-    const buffer = await downloadMediaMessage(
-      msg,
-      "buffer",
-      {},
-      {
-        logger,
-        reuploadRequest: sock?.updateMediaMessage ? sock.updateMediaMessage.bind(sock) : undefined,
-      }
-    );
+    const ctx = sock?.updateMediaMessage
+      ? { logger, reuploadRequest: sock.updateMediaMessage.bind(sock) }
+      : undefined;
 
-    const messageContent = msg.message;
-    let mimeType = "application/octet-stream";
-    let originalFileName: string | undefined;
+    const buffer = await downloadMediaMessage(msg, "buffer", {}, ctx);
 
-    if (messageContent?.imageMessage?.mimetype) {
-      mimeType = messageContent.imageMessage.mimetype;
-    } else if (messageContent?.videoMessage?.mimetype) {
-      mimeType = messageContent.videoMessage.mimetype;
-    } else if (messageContent?.audioMessage?.mimetype) {
-      mimeType = messageContent.audioMessage.mimetype;
-    } else if (messageContent?.documentMessage?.mimetype) {
-      mimeType = messageContent.documentMessage.mimetype;
-      originalFileName = messageContent.documentMessage.fileName || undefined;
-    } else if (messageContent?.stickerMessage?.mimetype) {
-      mimeType = messageContent.stickerMessage.mimetype;
-    }
+    const extracted = extractMessageContent(msg.message);
 
     return await this.saveMediaBuffer({
       chatJid,
       messageId,
-      buffer: buffer as Buffer,
-      mimeType,
-      originalFileName,
+      buffer,
+      mimeType: extracted.mediaMime || "application/octet-stream",
+      originalFileName: extracted.originalFileName,
       includeBase64,
     });
   }
 
   /**
-   * Resolves an outbound media file or url into a Baileys uploadable object.
+   * Resolves an outbound media file or URL into a Baileys uploadable payload.
    */
   resolveOutboundMedia(
     mediaPathOrUrl: string,
-    mediaType: "image" | "video" | "audio" | "document" | "sticker",
+    mediaType: OutboundMediaType,
     caption?: string
-  ): any {
+  ): AnyMessageContent {
     const isUrl = /^https?:\/\//i.test(mediaPathOrUrl);
-    const mediaSource = isUrl ? { url: mediaPathOrUrl } : { url: path.resolve(mediaPathOrUrl) };
+    const mediaSource = { url: isUrl ? mediaPathOrUrl : path.resolve(mediaPathOrUrl) };
 
-    switch (mediaType) {
-      case "image":
-        return { image: mediaSource, caption };
-      case "video":
-        return { video: mediaSource, caption };
-      case "audio":
-        return { audio: mediaSource, ptt: false };
-      case "document":
-        return {
-          document: mediaSource,
-          fileName: path.basename(mediaPathOrUrl),
-          caption,
-        };
-      case "sticker":
-        return { sticker: mediaSource };
-      default:
-        throw new Error(`Unsupported media type: ${mediaType}`);
+    const builders: Record<OutboundMediaType, () => AnyMessageContent> = {
+      image: () => ({ image: mediaSource, caption }),
+      video: () => ({ video: mediaSource, caption }),
+      audio: () => ({ audio: mediaSource, ptt: false }),
+      document: () => ({
+        document: mediaSource,
+        fileName: path.basename(mediaPathOrUrl),
+        mimetype: "application/octet-stream",
+        caption,
+      }),
+      sticker: () => ({ sticker: mediaSource }),
+    };
+
+    const builder = builders[mediaType];
+    if (!builder) {
+      throw new Error(`Unsupported media type: ${mediaType}`);
     }
+    return builder();
   }
 
   getExtensionForMime(mime: string): string {
     const cleanMime = mime.split(";")[0].trim().toLowerCase();
-    const map: Record<string, string> = {
-      "image/jpeg": "jpg",
-      "image/jpg": "jpg",
-      "image/png": "png",
-      "image/webp": "webp",
-      "image/gif": "gif",
-      "audio/ogg": "ogg",
-      "audio/mpeg": "mp3",
-      "audio/mp4": "m4a",
-      "audio/aac": "aac",
-      "video/mp4": "mp4",
-      "video/3gpp": "3gp",
-      "application/pdf": "pdf",
-      "application/zip": "zip",
-      "text/plain": "txt",
-    };
-    return map[cleanMime] || "bin";
+    return MIME_EXTENSIONS[cleanMime] || "bin";
   }
 }
 

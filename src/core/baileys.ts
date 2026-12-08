@@ -1,21 +1,29 @@
 import makeWASocket, {
   DisconnectReason,
-  type WASocket,
-  type WAMessage,
   type AnyMessageContent,
-  getContentType,
+  type Contact,
+  type GroupMetadata,
+  type WAMessage,
+  type WASocket,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import { EventEmitter } from "node:events";
+import type { Database } from "better-sqlite3";
 import { loadAuthState } from "./auth.js";
 import { rateLimiter } from "./rate-limiter.js";
-import { mediaManager } from "./media.js";
+import { mediaManager, type OutboundMediaType, type SavedMediaResult } from "./media.js";
+import { resolveWhatsAppVersion } from "./whatsapp/version.js";
+import {
+  buildChatUpdateFromMessage,
+  loadQuotedMessage,
+  normalizeWhatsAppMessage,
+} from "./whatsapp/message-parser.js";
 import { initDatabase } from "../db/database.js";
 import { ChatsRepository } from "../db/chats.repo.js";
 import { MessagesRepository } from "../db/messages.repo.js";
 import { ContactsRepository } from "../db/contacts.repo.js";
-import { GroupsRepository } from "../db/groups.repo.js";
-import { toJid, isGroupJid, jidToPhoneNumber } from "../utils/jid.js";
+import { GroupsRepository, type GroupMetadataRecord } from "../db/groups.repo.js";
+import { isGroupJid, jidToPhoneNumber, toJid } from "../utils/jid.js";
 import { RECONNECT } from "../config/constants.js";
 import { logger } from "../utils/logger.js";
 
@@ -32,8 +40,33 @@ export interface UserSessionInfo {
   phoneNumber?: string;
 }
 
+export interface ConnectionStateSnapshot {
+  status: ConnectionStatus;
+  qr: string | null;
+  pairingCode: string | null;
+  user: UserSessionInfo | null;
+}
+
+export interface SendMessageResult {
+  id?: string | null;
+  chatJid: string;
+  status: "sent";
+  timestamp: number;
+  mediaType?: OutboundMediaType;
+}
+
+export interface ReactionResult {
+  success: boolean;
+  chatJid: string;
+  messageId: string;
+  emoji: string;
+  resultKey?: string | null;
+}
+
 export class BaileysClient extends EventEmitter {
   private sock: WASocket | null = null;
+  private startPromise: Promise<void> | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
   private status: ConnectionStatus = "disconnected";
   private latestQr: string | null = null;
   private pairingCode: string | null = null;
@@ -41,22 +74,13 @@ export class BaileysClient extends EventEmitter {
   private reconnectAttempts = 0;
   private isExplicitStop = false;
 
-  public db = initDatabase();
-  public chatsRepo = new ChatsRepository(this.db);
-  public messagesRepo = new MessagesRepository(this.db);
-  public contactsRepo = new ContactsRepository(this.db);
-  public groupsRepo = new GroupsRepository(this.db);
+  public readonly db: Database = initDatabase();
+  public readonly chatsRepo = new ChatsRepository(this.db);
+  public readonly messagesRepo = new MessagesRepository(this.db);
+  public readonly contactsRepo = new ContactsRepository(this.db);
+  public readonly groupsRepo = new GroupsRepository(this.db);
 
-  constructor() {
-    super();
-  }
-
-  getStatus(): {
-    status: ConnectionStatus;
-    qr: string | null;
-    pairingCode: string | null;
-    user: UserSessionInfo | null;
-  } {
+  getStatus(): ConnectionStateSnapshot {
     return {
       status: this.status,
       qr: this.latestQr,
@@ -69,60 +93,121 @@ export class BaileysClient extends EventEmitter {
     return this.sock;
   }
 
+  private setStatus(status: ConnectionStatus): void {
+    this.status = status;
+    this.emit("status", status);
+  }
+
+  private requireSocket(): WASocket {
+    if (!this.sock) {
+      throw new Error("WhatsApp socket not connected");
+    }
+    return this.sock;
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   async start(): Promise<void> {
-    if (this.status === "connecting" || this.status === "connected") {
+    if (this.status === "connected" && this.sock) {
       return;
     }
+    if (this.startPromise) {
+      return this.startPromise;
+    }
 
+    this.clearReconnectTimer();
     this.isExplicitStop = false;
-    this.status = "connecting";
-    this.emit("status", this.status);
 
-    const { state, saveCreds, clearAuth } = await loadAuthState();
+    this.startPromise = this.connectSocket().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  async stop(): Promise<void> {
+    this.isExplicitStop = true;
+    this.clearReconnectTimer();
+
+    if (this.sock) {
+      const currentSock = this.sock;
+      this.sock = null;
+      try {
+        currentSock.end(undefined);
+      } catch (err) {
+        logger.debug({ err }, "Ignored error while ending WhatsApp socket");
+      }
+    }
+
+    this.setStatus("disconnected");
+  }
+
+  private async connectSocket(): Promise<void> {
+    this.setStatus("connecting");
+
+    const [{ state, saveCreds, clearAuth }, version] = await Promise.all([
+      loadAuthState(),
+      resolveWhatsAppVersion(),
+    ]);
+
+    const baileysLogger = logger.child(
+      { module: "baileys" },
+      { level: process.env.BAILEYS_LOG_LEVEL || "warn" }
+    );
 
     const sock = makeWASocket({
       auth: state,
-      logger,
+      logger: baileysLogger,
+      ...(version ? { version } : {}),
       printQRInTerminal: false,
       browser: ["whatsapp-mcp", "Chrome", "1.0.0"],
-      // Message lookup for Signal retry decrypts
       getMessage: async (key) => {
-        if (key.remoteJid && key.id) {
-          const raw = this.messagesRepo.getRawMessage(key.remoteJid, key.id);
-          if (raw) {
-            try {
-              return JSON.parse(raw);
-            } catch {
-              return undefined;
-            }
-          }
+        if (!key.remoteJid || !key.id) return undefined;
+        const raw = this.messagesRepo.getRawMessage(key.remoteJid, key.id);
+        if (!raw) return undefined;
+        try {
+          return JSON.parse(raw);
+        } catch {
+          return undefined;
         }
-        return undefined;
       },
       cachedGroupMetadata: async (jid) => {
         const group = this.groupsRepo.getGroup(jid);
-        return (group as any) || undefined;
+        return (group as unknown as GroupMetadata) || undefined;
       },
     });
 
     this.sock = sock;
+    this.bindSocketEvents(sock, saveCreds, clearAuth);
+  }
 
-    // Credentials update
-    sock.ev.on("creds.update", saveCreds);
+  private bindSocketEvents(
+    sock: WASocket,
+    saveCreds: () => Promise<void>,
+    clearAuth: () => void
+  ): void {
+    sock.ev.on("creds.update", () => {
+      if (this.sock === sock) {
+        saveCreds().catch((err) => {
+          logger.error({ err }, "Failed saving WhatsApp credentials");
+        });
+      }
+    });
 
-    // Connection lifecycle
-    sock.ev.on("connection.update", async (update) => {
-      const { connection, lastDisconnect, qr } = update;
+    sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
+      if (this.sock !== sock) return;
 
       if (qr) {
         this.latestQr = qr;
-        this.status = "qr_ready";
+        this.setStatus("qr_ready");
         this.emit("qr", qr);
-        this.emit("status", this.status);
       }
 
       if (connection === "open") {
-        this.status = "connected";
         this.latestQr = null;
         this.pairingCode = null;
         this.reconnectAttempts = 0;
@@ -136,11 +221,11 @@ export class BaileysClient extends EventEmitter {
 
         logger.info({ user: this.userInfo }, "Connected to WhatsApp successfully");
         this.emit("connected", this.userInfo);
-        this.emit("status", this.status);
+        this.setStatus("connected");
       }
 
       if (connection === "close") {
-        const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
+        const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
         logger.warn(
@@ -148,72 +233,61 @@ export class BaileysClient extends EventEmitter {
           "WhatsApp connection closed"
         );
 
+        this.sock = null;
+
         if (isLoggedOut) {
-          this.status = "logged_out";
           this.userInfo = null;
           this.latestQr = null;
           clearAuth();
-          this.emit("status", this.status);
+          this.setStatus("logged_out");
         } else if (!this.isExplicitStop) {
-          this.status = "disconnected";
-          this.emit("status", this.status);
+          this.setStatus("disconnected");
           this.scheduleReconnect();
         }
       }
     });
 
-    // Inbound & Outbound messages
-    sock.ev.on("messages.upsert", async ({ messages, type }) => {
+    sock.ev.on("messages.upsert", ({ messages }) => {
       for (const msg of messages) {
         this.processIncomingMessage(msg);
       }
     });
 
-    // History sync on initial pairing
     sock.ev.on("messaging-history.set", ({ chats, contacts, messages, isLatest }) => {
       logger.info(
-        { chatsCount: chats.length, contactsCount: contacts.length, messagesCount: messages.length, isLatest },
+        {
+          chatsCount: chats.length,
+          contactsCount: contacts.length,
+          messagesCount: messages.length,
+          isLatest,
+        },
         "Received history sync from WhatsApp"
       );
 
       for (const chat of chats) {
+        if (!chat.id) continue;
         this.chatsRepo.upsertChat({
           jid: chat.id,
           name: chat.name || undefined,
           unreadCount: chat.unreadCount ?? 0,
+          lastMessageTimestamp: Number(chat.conversationTimestamp || 0) * 1000 || 0,
           isGroup: isGroupJid(chat.id),
           isArchived: Boolean(chat.archived),
           isPinned: Boolean(chat.pinned),
         });
       }
 
-      for (const contact of contacts) {
-        this.contactsRepo.upsertContact({
-          jid: contact.id,
-          name: contact.name || undefined,
-          notifyName: contact.notify || undefined,
-          verifiedName: contact.verifiedName || undefined,
-        });
-      }
+      this.upsertContacts(contacts);
 
       for (const msg of messages) {
         this.processIncomingMessage(msg);
       }
     });
 
-    // Contacts updates
     sock.ev.on("contacts.upsert", (contacts) => {
-      for (const contact of contacts) {
-        this.contactsRepo.upsertContact({
-          jid: contact.id,
-          name: contact.name || undefined,
-          notifyName: contact.notify || undefined,
-          verifiedName: contact.verifiedName || undefined,
-        });
-      }
+      this.upsertContacts(contacts);
     });
 
-    // Group participants update
     sock.ev.on("group-participants.update", async ({ id }) => {
       try {
         const metadata = await sock.groupMetadata(id);
@@ -234,11 +308,8 @@ export class BaileysClient extends EventEmitter {
       throw new Error("Invalid phone number. Provide numbers with country code (e.g. 15551234567)");
     }
 
-    if (!this.sock) {
-      throw new Error("Socket initialization failed");
-    }
-
-    const code = await this.sock.requestPairingCode(cleanNumber);
+    const sock = this.requireSocket();
+    const code = await sock.requestPairingCode(cleanNumber);
     this.pairingCode = code;
     this.emit("pairingCode", code);
     return code;
@@ -246,6 +317,8 @@ export class BaileysClient extends EventEmitter {
 
   async logout(): Promise<void> {
     this.isExplicitStop = true;
+    this.clearReconnectTimer();
+
     if (this.sock) {
       try {
         await this.sock.logout();
@@ -253,92 +326,69 @@ export class BaileysClient extends EventEmitter {
         logger.warn({ err }, "Error during socket logout call");
       }
     }
+
     const { clearAuth } = await loadAuthState();
     clearAuth();
-    this.status = "logged_out";
     this.userInfo = null;
+    this.latestQr = null;
     this.sock = null;
-    this.emit("status", this.status);
+    this.setStatus("logged_out");
   }
 
   async sendMessage(
     recipient: string,
     text: string,
-    options: {
-      quotedMessageId?: string;
-      mentions?: string[];
-      dryRun?: boolean;
-    } = {}
-  ): Promise<any> {
+    options: { quotedMessageId?: string; mentions?: string[]; dryRun?: boolean } = {}
+  ): Promise<SendMessageResult> {
     const targetJid = toJid(recipient);
+    const payload: AnyMessageContent = {
+      text,
+      mentions: options.mentions?.map(toJid),
+    };
 
-    return await rateLimiter.executeWithSimulation({
-      recipientJid: targetJid,
+    return this.sendQueuedPayload(targetJid, payload, {
+      quotedMessageId: options.quotedMessageId,
       dryRun: options.dryRun,
-      sendComposing: async (jid) => {
-        if (this.sock) await this.sock.sendPresenceUpdate("composing", jid);
-      },
-      action: async () => {
-        if (!this.sock) throw new Error("WhatsApp socket not connected");
-
-        let quoted: any;
-        if (options.quotedMessageId) {
-          const raw = this.messagesRepo.getRawMessage(targetJid, options.quotedMessageId);
-          if (raw) quoted = JSON.parse(raw);
-        }
-
-        const payload: AnyMessageContent = {
-          text,
-          mentions: options.mentions?.map(toJid),
-        };
-
-        const result = await this.sock.sendMessage(targetJid, payload, { quoted });
-        if (result) this.processIncomingMessage(result);
-        return {
-          id: result?.key.id,
-          chatJid: targetJid,
-          status: "sent",
-          timestamp: Date.now(),
-        };
-      },
     });
   }
 
   async sendMedia(
     recipient: string,
     mediaPathOrUrl: string,
-    mediaType: "image" | "video" | "audio" | "document" | "sticker",
-    options: {
-      caption?: string;
-      quotedMessageId?: string;
-      dryRun?: boolean;
-    } = {}
-  ): Promise<any> {
+    mediaType: OutboundMediaType,
+    options: { caption?: string; quotedMessageId?: string; dryRun?: boolean } = {}
+  ): Promise<SendMessageResult> {
     const targetJid = toJid(recipient);
+    const content = mediaManager.resolveOutboundMedia(mediaPathOrUrl, mediaType, options.caption);
 
-    return await rateLimiter.executeWithSimulation({
+    const result = await this.sendQueuedPayload(targetJid, content, {
+      quotedMessageId: options.quotedMessageId,
+      dryRun: options.dryRun,
+    });
+    return { ...result, mediaType };
+  }
+
+  private async sendQueuedPayload(
+    targetJid: string,
+    payload: AnyMessageContent,
+    options: { quotedMessageId?: string; dryRun?: boolean }
+  ): Promise<SendMessageResult> {
+    return rateLimiter.executeWithSimulation({
       recipientJid: targetJid,
       dryRun: options.dryRun,
       sendComposing: async (jid) => {
         if (this.sock) await this.sock.sendPresenceUpdate("composing", jid);
       },
       action: async () => {
-        if (!this.sock) throw new Error("WhatsApp socket not connected");
-
-        const content = mediaManager.resolveOutboundMedia(mediaPathOrUrl, mediaType, options.caption);
-
-        let quoted: any;
-        if (options.quotedMessageId) {
-          const raw = this.messagesRepo.getRawMessage(targetJid, options.quotedMessageId);
-          if (raw) quoted = JSON.parse(raw);
+        const sock = this.requireSocket();
+        const quoted = loadQuotedMessage(this.messagesRepo, targetJid, options.quotedMessageId);
+        const result = await sock.sendMessage(targetJid, payload, { quoted });
+        if (result) {
+          this.processIncomingMessage(result);
         }
-
-        const result = await this.sock.sendMessage(targetJid, content, { quoted });
-        if (result) this.processIncomingMessage(result);
         return {
           id: result?.key.id,
           chatJid: targetJid,
-          mediaType,
           status: "sent",
           timestamp: Date.now(),
         };
@@ -346,25 +396,22 @@ export class BaileysClient extends EventEmitter {
     });
   }
 
-  async reactToMessage(chat: string, messageId: string, emoji: string): Promise<any> {
+  async reactToMessage(chat: string, messageId: string, emoji: string): Promise<ReactionResult> {
     const chatJid = toJid(chat);
-    if (!this.sock) throw new Error("WhatsApp socket not connected");
+    const sock = this.requireSocket();
 
     const message = this.messagesRepo.getMessage(chatJid, messageId);
-    const key = {
-      remoteJid: chatJid,
-      id: messageId,
-      fromMe: message ? message.fromMe : false,
-    };
-
-    const reactionMessage = {
+    const result = await sock.sendMessage(chatJid, {
       react: {
         text: emoji,
-        key,
+        key: {
+          remoteJid: chatJid,
+          id: messageId,
+          fromMe: message ? message.fromMe : false,
+        },
       },
-    };
+    });
 
-    const result = await this.sock.sendMessage(chatJid, reactionMessage);
     return {
       success: true,
       chatJid,
@@ -374,17 +421,20 @@ export class BaileysClient extends EventEmitter {
     };
   }
 
-  async downloadMedia(chat: string, messageId: string, includeBase64 = false): Promise<any> {
+  async downloadMedia(
+    chat: string,
+    messageId: string,
+    includeBase64 = false
+  ): Promise<SavedMediaResult> {
     const chatJid = toJid(chat);
-    if (!this.sock) throw new Error("WhatsApp socket not connected");
+    const sock = this.requireSocket();
 
     const raw = this.messagesRepo.getRawMessage(chatJid, messageId);
     if (!raw) throw new Error(`Message ${messageId} not found in chat ${chatJid}`);
 
     const msg: WAMessage = JSON.parse(raw);
-    const saved = await mediaManager.downloadAndSaveMedia(msg, this.sock, includeBase64);
+    const saved = await mediaManager.downloadAndSaveMedia(msg, sock, includeBase64);
 
-    // Update DB with local media path
     this.messagesRepo.upsertMessage({
       id: messageId,
       chatJid,
@@ -399,9 +449,11 @@ export class BaileysClient extends EventEmitter {
     return saved;
   }
 
-  async getGroupMetadata(group: string): Promise<any> {
+  async getGroupMetadata(group: string): Promise<GroupMetadata | GroupMetadataRecord> {
     const groupJid = toJid(group);
-    if (!isGroupJid(groupJid)) throw new Error(`${groupJid} is not a valid WhatsApp group JID`);
+    if (!isGroupJid(groupJid)) {
+      throw new Error(`${groupJid} is not a valid WhatsApp group JID`);
+    }
 
     if (this.sock) {
       try {
@@ -418,113 +470,54 @@ export class BaileysClient extends EventEmitter {
     return cached;
   }
 
-  async createGroup(subject: string, participants: string[]): Promise<any> {
-    if (!this.sock) throw new Error("WhatsApp socket not connected");
-    const targetParticipants = participants.map(toJid);
-    const group = await this.sock.groupCreate(subject, targetParticipants);
-    return group;
+  async createGroup(subject: string, participants: string[]): Promise<GroupMetadata> {
+    const sock = this.requireSocket();
+    return sock.groupCreate(subject, participants.map(toJid));
   }
 
   async manageGroupParticipants(
     group: string,
     action: "add" | "remove" | "promote" | "demote",
     participants: string[]
-  ): Promise<any> {
+  ): Promise<unknown> {
     const groupJid = toJid(group);
-    if (!this.sock) throw new Error("WhatsApp socket not connected");
-    const targetParticipants = participants.map(toJid);
-    const result = await this.sock.groupParticipantsUpdate(groupJid, targetParticipants, action);
-    return result;
+    const sock = this.requireSocket();
+    return sock.groupParticipantsUpdate(groupJid, participants.map(toJid), action);
   }
 
   async getGroupInviteCode(group: string, revoke = false): Promise<string> {
     const groupJid = toJid(group);
-    if (!this.sock) throw new Error("WhatsApp socket not connected");
+    const sock = this.requireSocket();
     if (revoke) {
-      await this.sock.groupRevokeInvite(groupJid);
+      await sock.groupRevokeInvite(groupJid);
     }
-    const code = await this.sock.groupInviteCode(groupJid);
+    const code = await sock.groupInviteCode(groupJid);
     return `https://chat.whatsapp.com/${code}`;
   }
 
-  private processIncomingMessage(msg: WAMessage): void {
-    if (!msg.key || !msg.message) return;
-
-    const chatJid = toJid(msg.key.remoteJid || "");
-    const messageId = msg.key.id || "";
-    if (!chatJid || !messageId) return;
-
-    const fromMe = Boolean(msg.key.fromMe);
-    const senderJid = msg.key.participant ? toJid(msg.key.participant) : chatJid;
-    const timestamp = msg.messageTimestamp ? Number(msg.messageTimestamp) * 1000 : Date.now();
-
-    const contentType = getContentType(msg.message);
-    const messageContent = msg.message;
-    let textContent: string | null = null;
-    let messageType = "text";
-    let mediaMime: string | null = null;
-
-    if (contentType === "conversation") {
-      textContent = messageContent.conversation || null;
-      messageType = "text";
-    } else if (contentType === "extendedTextMessage") {
-      textContent = messageContent.extendedTextMessage?.text || null;
-      messageType = "text";
-    } else if (contentType === "imageMessage") {
-      textContent = messageContent.imageMessage?.caption || null;
-      mediaMime = messageContent.imageMessage?.mimetype || "image/jpeg";
-      messageType = "image";
-    } else if (contentType === "videoMessage") {
-      textContent = messageContent.videoMessage?.caption || null;
-      mediaMime = messageContent.videoMessage?.mimetype || "video/mp4";
-      messageType = "video";
-    } else if (contentType === "audioMessage") {
-      mediaMime = messageContent.audioMessage?.mimetype || "audio/ogg";
-      messageType = "audio";
-    } else if (contentType === "documentMessage") {
-      textContent = messageContent.documentMessage?.fileName || messageContent.documentMessage?.caption || null;
-      mediaMime = messageContent.documentMessage?.mimetype || "application/octet-stream";
-      messageType = "document";
-    } else if (contentType === "stickerMessage") {
-      mediaMime = messageContent.stickerMessage?.mimetype || "image/webp";
-      messageType = "sticker";
-    } else if (contentType === "reactionMessage") {
-      textContent = messageContent.reactionMessage?.text || null;
-      messageType = "reaction";
-    } else {
-      messageType = contentType || "other";
+  private upsertContacts(contacts: Contact[]): void {
+    for (const contact of contacts) {
+      if (!contact.id) continue;
+      this.contactsRepo.upsertContact({
+        jid: contact.id,
+        name: contact.name || undefined,
+        notifyName: contact.notify || undefined,
+        verifiedName: contact.verifiedName || undefined,
+      });
     }
-
-    const rawPayload = JSON.stringify(msg);
-
-    // Store message in SQLite
-    this.messagesRepo.upsertMessage({
-      id: messageId,
-      chatJid,
-      senderJid,
-      timestamp,
-      fromMe,
-      messageType,
-      textContent,
-      mediaMime,
-      rawPayload,
-      status: fromMe ? "sent" : "received",
-    });
-
-    // Update chat metadata in SQLite
-    const existingChat = this.chatsRepo.getChat(chatJid);
-    const unreadCount = fromMe ? 0 : (existingChat?.unreadCount || 0) + 1;
-
-    this.chatsRepo.upsertChat({
-      jid: chatJid,
-      name: msg.pushName || existingChat?.name || undefined,
-      unreadCount,
-      lastMessageTimestamp: timestamp,
-      isGroup: isGroupJid(chatJid),
-    });
   }
 
-  private cacheGroupMetadata(metadata: any): void {
+  private processIncomingMessage(msg: WAMessage): void {
+    const record = normalizeWhatsAppMessage(msg);
+    if (!record) return;
+
+    this.messagesRepo.upsertMessage(record);
+
+    const existingChat = this.chatsRepo.getChat(record.chatJid);
+    this.chatsRepo.upsertChat(buildChatUpdateFromMessage(msg, record, existingChat));
+  }
+
+  private cacheGroupMetadata(metadata: GroupMetadata | null | undefined): void {
     if (!metadata || !metadata.id) return;
     this.groupsRepo.upsertGroup({
       jid: metadata.id,
@@ -532,14 +525,15 @@ export class BaileysClient extends EventEmitter {
       description: metadata.desc || undefined,
       ownerJid: metadata.owner || undefined,
       creationTimestamp: metadata.creation ? metadata.creation * 1000 : undefined,
-      participants: (metadata.participants || []).map((p: any) => ({
+      participants: (metadata.participants || []).map((p) => ({
         id: p.id,
-        admin: p.admin || null,
+        admin: p.admin === "admin" || p.admin === "superadmin" ? p.admin : null,
       })),
     });
   }
 
   private scheduleReconnect(): void {
+    this.clearReconnectTimer();
     this.reconnectAttempts += 1;
     const delay = Math.min(
       RECONNECT.INITIAL_DELAY_MS * Math.pow(RECONNECT.FACTOR, this.reconnectAttempts - 1),
@@ -547,7 +541,8 @@ export class BaileysClient extends EventEmitter {
     );
 
     logger.info({ attempt: this.reconnectAttempts, delayMs: delay }, "Scheduling WhatsApp reconnect");
-    setTimeout(() => {
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       if (!this.isExplicitStop && this.status !== "connected") {
         this.start().catch((err) => {
           logger.error({ err }, "Reconnect attempt failed");
