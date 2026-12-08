@@ -32,6 +32,7 @@ Running `whatsapp-mcp` as a standalone daemon provides critical advantages:
 ## Features
 
 - **Daemon-First Transport**: Powered by **Streamable HTTP** (`/mcp`, MCP Spec 2025-03-26) and legacy Server-Sent Events (`/sse`, MCP Spec 2024-11-05).
+- **Dynamic WhatsApp Web Version Negotiation**: Automatically resolves the latest compatible WhatsApp Web protocol version via `fetchLatestWaWebVersion()` on startup/reconnect to avoid `405 Connection Failure` rejections.
 - **Background Daemon CLI**: Start, monitor, and stop the daemon directly via `npx @ahmadmcer/whatsapp-mcp --daemon`, `status`, and `stop`.
 - **Multi-Device Authentication**: Interactive terminal login supporting both ASCII QR code scanning and phone number pairing codes.
 - **Embedded SQLite Storage**: Built on `better-sqlite3` with WAL mode. Messages, chats, contacts, and groups are indexed locally, powering instant queries, FTS5 full-text search, and fulfilling Baileys' Signal retry lookups (`getMessage`).
@@ -257,12 +258,41 @@ The HTTP server exposes a built-in health & diagnostic endpoint:
 
 ---
 
-## Testing
+## Architecture & Development
 
-Run unit and integration test suites via Vitest:
+```text
+src/
+├── index.ts                      # CLI entrypoint, flags, and lifecycle shutdown
+├── cli/
+│   ├── daemon.ts                 # Detached daemon spawn, PID, stop, and status CLI
+│   └── login.ts                  # Interactive QR & pairing-code terminal login
+├── config/
+│   ├── constants.ts              # Limits, rate-limiter jitter, reconnect & daemon timings
+│   └── env.ts                    # Environment variables & ~/.whatsapp-mcp path resolution
+├── core/
+│   ├── auth.ts                   # Baileys multi-file auth state loader
+│   ├── baileys.ts                # WhatsApp socket manager & domain actions
+│   ├── media.ts                  # Path-safe media decryption, caching & outbound builder
+│   ├── rate-limiter.ts           # Sequential queue with typing simulation & jitter
+│   └── whatsapp/
+│       ├── message-parser.ts     # Normalized message/media extractor & quoted reply loader
+│       └── version.ts            # Live WA Web protocol version resolver
+├── db/
+│   ├── database.ts               # SQLite WAL initializer & limit clamping helper
+│   ├── schema.ts                 # Tables, indexes, and FTS5 triggers
+│   └── *.repo.ts                 # Typed repositories (chats, messages, contacts, groups)
+└── mcp/
+    ├── server.ts                 # MCP tool registry
+    ├── tools/                    # Modular MCP tool primitives + shared response helpers
+    └── transports/               # Streamable HTTP (/mcp), legacy SSE (/sse), & deprecated stdio
+```
+
+Run type-checking, build, and unit/integration test suites:
 
 ```bash
-npm run test
+npm run typecheck
+npm run build
+npm test
 ```
 
 ---
