@@ -39,7 +39,7 @@ export const PATHS = {
 export const CONFIG = {
   LOG_LEVEL: process.env.LOG_LEVEL || "info",
   SERVER_NAME: "whatsapp-mcp",
-  SERVER_VERSION: "1.0.3",
+  SERVER_VERSION: "1.1.0",
   DEFAULT_PORT: Number.parseInt(process.env.PORT || "3000", 10),
   DEFAULT_HOST: process.env.HOST || "0.0.0.0",
   DEFAULT_TRANSPORT: (process.env.MCP_TRANSPORT || "http") as "http" | "sse" | "stdio",
