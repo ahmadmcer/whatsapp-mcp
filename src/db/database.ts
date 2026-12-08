@@ -5,11 +5,22 @@ import { SCHEMA_SQL } from "./schema.js";
 import { PATHS } from "../config/env.js";
 import { logger } from "../utils/logger.js";
 
-export function initDatabase(dbPath: string = PATHS.DB_FILE): Database {
-  const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+/**
+ * Clamps an optional user-provided pagination limit to [1, maxLimit].
+ */
+export function clampLimit(
+  value: number | undefined,
+  defaultLimit: number,
+  maxLimit: number
+): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return defaultLimit;
   }
+  return Math.max(1, Math.min(Math.floor(value), maxLimit));
+}
+
+export function initDatabase(dbPath: string = PATHS.DB_FILE): Database {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 
   const db = new DatabaseConstructor(dbPath);
 

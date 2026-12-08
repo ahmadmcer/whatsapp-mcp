@@ -1,4 +1,6 @@
 import type { Database } from "better-sqlite3";
+import { LIMITS } from "../config/constants.js";
+import { clampLimit } from "./database.js";
 
 export interface ContactRecord {
   jid: string;
@@ -12,6 +14,15 @@ export interface ContactRecord {
 export interface ListContactsOptions {
   query?: string;
   limit?: number;
+}
+
+interface ContactRow {
+  jid: string;
+  name: string | null;
+  notify_name: string | null;
+  verified_name: string | null;
+  status_text: string | null;
+  updated_at: number;
 }
 
 export class ContactsRepository {
@@ -40,15 +51,20 @@ export class ContactsRepository {
   }
 
   getContact(jid: string): ContactRecord | null {
-    const row = this.db.prepare("SELECT * FROM contacts WHERE jid = ?").get(jid) as any;
-    if (!row) return null;
-    return this.mapRow(row);
+    const row = this.db.prepare("SELECT * FROM contacts WHERE jid = ?").get(jid) as
+      | ContactRow
+      | undefined;
+    return row ? this.mapRow(row) : null;
   }
 
   listContacts(options: ListContactsOptions = {}): ContactRecord[] {
-    const limit = options.limit ?? 50;
+    const limit = clampLimit(
+      options.limit,
+      LIMITS.DEFAULT_CONTACT_LIST_LIMIT,
+      LIMITS.MAX_CONTACT_LIST_LIMIT
+    );
     const conditions: string[] = [];
-    const params: any[] = [];
+    const params: unknown[] = [];
 
     if (options.query) {
       conditions.push("(name LIKE ? OR notify_name LIKE ? OR jid LIKE ?)");
@@ -64,11 +80,11 @@ export class ContactsRepository {
     `;
     params.push(limit);
 
-    const rows = this.db.prepare(sql).all(...params) as any[];
+    const rows = this.db.prepare(sql).all(...params) as ContactRow[];
     return rows.map((r) => this.mapRow(r));
   }
 
-  private mapRow(row: any): ContactRecord {
+  private mapRow(row: ContactRow): ContactRecord {
     return {
       jid: row.jid,
       name: row.name,

@@ -15,6 +15,16 @@ export interface GroupMetadataRecord {
   updatedAt?: number;
 }
 
+interface GroupRow {
+  jid: string;
+  subject: string;
+  description: string | null;
+  owner_jid: string | null;
+  creation_timestamp: number;
+  participants_json: string | null;
+  updated_at: number;
+}
+
 export class GroupsRepository {
   constructor(private db: Database) {}
 
@@ -43,21 +53,24 @@ export class GroupsRepository {
   }
 
   getGroup(jid: string): GroupMetadataRecord | null {
-    const row = this.db.prepare("SELECT * FROM groups_metadata WHERE jid = ?").get(jid) as any;
-    if (!row) return null;
-    return this.mapRow(row);
+    const row = this.db.prepare("SELECT * FROM groups_metadata WHERE jid = ?").get(jid) as
+      | GroupRow
+      | undefined;
+    return row ? this.mapRow(row) : null;
   }
 
   listGroups(): GroupMetadataRecord[] {
-    const rows = this.db.prepare("SELECT * FROM groups_metadata ORDER BY subject ASC").all() as any[];
+    const rows = this.db
+      .prepare("SELECT * FROM groups_metadata ORDER BY subject ASC")
+      .all() as GroupRow[];
     return rows.map((r) => this.mapRow(r));
   }
 
-  private mapRow(row: any): GroupMetadataRecord {
+  private mapRow(row: GroupRow): GroupMetadataRecord {
     let participants: GroupParticipant[] = [];
     try {
       if (row.participants_json) {
-        participants = JSON.parse(row.participants_json);
+        participants = JSON.parse(row.participants_json) as GroupParticipant[];
       }
     } catch {
       participants = [];

@@ -1,5 +1,6 @@
 import type { Database } from "better-sqlite3";
 import { LIMITS } from "../config/constants.js";
+import { clampLimit } from "./database.js";
 
 export interface ChatRecord {
   jid: string;
@@ -16,6 +17,17 @@ export interface ListChatsOptions {
   limit?: number;
   query?: string;
   unreadOnly?: boolean;
+}
+
+interface ChatRow {
+  jid: string;
+  name: string | null;
+  unread_count: number;
+  last_message_timestamp: number;
+  is_group: number;
+  is_archived: number;
+  is_pinned: number;
+  updated_at: number;
 }
 
 export class ChatsRepository {
@@ -48,15 +60,14 @@ export class ChatsRepository {
   }
 
   getChat(jid: string): ChatRecord | null {
-    const row = this.db.prepare("SELECT * FROM chats WHERE jid = ?").get(jid) as any;
-    if (!row) return null;
-    return this.mapRow(row);
+    const row = this.db.prepare("SELECT * FROM chats WHERE jid = ?").get(jid) as ChatRow | undefined;
+    return row ? this.mapRow(row) : null;
   }
 
   listChats(options: ListChatsOptions = {}): ChatRecord[] {
-    const limit = Math.min(options.limit ?? LIMITS.DEFAULT_CHAT_LIST_LIMIT, LIMITS.MAX_CHAT_LIST_LIMIT);
+    const limit = clampLimit(options.limit, LIMITS.DEFAULT_CHAT_LIST_LIMIT, LIMITS.MAX_CHAT_LIST_LIMIT);
     const conditions: string[] = [];
-    const params: any[] = [];
+    const params: unknown[] = [];
 
     if (options.unreadOnly) {
       conditions.push("unread_count > 0");
@@ -76,7 +87,7 @@ export class ChatsRepository {
     `;
 
     params.push(limit);
-    const rows = this.db.prepare(sql).all(...params) as any[];
+    const rows = this.db.prepare(sql).all(...params) as ChatRow[];
     return rows.map((r) => this.mapRow(r));
   }
 
@@ -84,7 +95,7 @@ export class ChatsRepository {
     this.db.prepare("UPDATE chats SET unread_count = 0, updated_at = ? WHERE jid = ?").run(Date.now(), jid);
   }
 
-  private mapRow(row: any): ChatRecord {
+  private mapRow(row: ChatRow): ChatRecord {
     return {
       jid: row.jid,
       name: row.name,
