@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { baileysClient } from "../../core/baileys.js";
+import { runToolAction } from "./response.js";
 
 export function registerMediaTools(server: McpServer): void {
   server.tool(
@@ -14,18 +15,9 @@ export function registerMediaTools(server: McpServer): void {
         .optional()
         .describe("If true and media is an image < 1MB, includes base64 data URI directly in output for multimodal vision models"),
     },
-    async ({ chatJid, messageId, includeBase64 }) => {
-      try {
-        const result = await baileysClient.downloadMedia(chatJid, messageId, includeBase64);
-        return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-        };
-      } catch (err: any) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Failed to download media: ${err.message}` }],
-        };
-      }
-    }
+    async ({ chatJid, messageId, includeBase64 }) =>
+      runToolAction("Failed to download media", () =>
+        baileysClient.downloadMedia(chatJid, messageId, includeBase64)
+      )
   );
 }

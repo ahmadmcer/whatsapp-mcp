@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { baileysClient } from "../../core/baileys.js";
+import { runToolAction } from "./response.js";
 
 export function registerMessageTools(server: McpServer): void {
   server.tool(
@@ -15,23 +16,10 @@ export function registerMessageTools(server: McpServer): void {
       mentions: z.array(z.string()).optional().describe("Array of user phone numbers or JIDs to mention in the message"),
       dryRun: z.boolean().optional().describe("If true, simulates the send without actually dispatching over WhatsApp network"),
     },
-    async ({ recipientJid, message, quotedMessageId, mentions, dryRun }) => {
-      try {
-        const result = await baileysClient.sendMessage(recipientJid, message, {
-          quotedMessageId,
-          mentions,
-          dryRun,
-        });
-        return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-        };
-      } catch (err: any) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Failed to send message: ${err.message}` }],
-        };
-      }
-    }
+    async ({ recipientJid, message, quotedMessageId, mentions, dryRun }) =>
+      runToolAction("Failed to send message", () =>
+        baileysClient.sendMessage(recipientJid, message, { quotedMessageId, mentions, dryRun })
+      )
   );
 
   server.tool(
@@ -47,23 +35,14 @@ export function registerMessageTools(server: McpServer): void {
       quotedMessageId: z.string().optional().describe("Message ID to reply/quote"),
       dryRun: z.boolean().optional().describe("If true, simulates dispatch without network transmission"),
     },
-    async ({ recipientJid, mediaPathOrUrl, mediaType, caption, quotedMessageId, dryRun }) => {
-      try {
-        const result = await baileysClient.sendMedia(recipientJid, mediaPathOrUrl, mediaType, {
+    async ({ recipientJid, mediaPathOrUrl, mediaType, caption, quotedMessageId, dryRun }) =>
+      runToolAction("Failed to send media", () =>
+        baileysClient.sendMedia(recipientJid, mediaPathOrUrl, mediaType, {
           caption,
           quotedMessageId,
           dryRun,
-        });
-        return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-        };
-      } catch (err: any) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Failed to send media: ${err.message}` }],
-        };
-      }
-    }
+        })
+      )
   );
 
   server.tool(
@@ -76,18 +55,9 @@ export function registerMessageTools(server: McpServer): void {
         .string()
         .describe("Single emoji character (e.g. '👍', '❤️', '🔥', '😂') or empty string '' to remove an existing reaction"),
     },
-    async ({ chatJid, messageId, emoji }) => {
-      try {
-        const result = await baileysClient.reactToMessage(chatJid, messageId, emoji);
-        return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-        };
-      } catch (err: any) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Failed to react to message: ${err.message}` }],
-        };
-      }
-    }
+    async ({ chatJid, messageId, emoji }) =>
+      runToolAction("Failed to react to message", () =>
+        baileysClient.reactToMessage(chatJid, messageId, emoji)
+      )
   );
 }

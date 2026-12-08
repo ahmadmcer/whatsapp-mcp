@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { baileysClient } from "../../core/baileys.js";
 import { toJid } from "../../utils/jid.js";
+import { jsonToolResult } from "./response.js";
 
 export function registerContactTools(server: McpServer): void {
   server.tool(
@@ -13,9 +14,7 @@ export function registerContactTools(server: McpServer): void {
     },
     async ({ limit, query }) => {
       const contacts = baileysClient.contactsRepo.listContacts({ limit, query });
-      return {
-        content: [{ type: "text", text: JSON.stringify({ count: contacts.length, contacts }, null, 2) }],
-      };
+      return jsonToolResult({ count: contacts.length, contacts });
     }
   );
 
@@ -35,8 +34,11 @@ export function registerContactTools(server: McpServer): void {
 
       if (sock) {
         try {
-          const statusResult = await sock.fetchStatus(targetJid);
-          if (statusResult?.status) statusText = statusResult.status;
+          const statusEntries = await sock.fetchStatus(targetJid);
+          const statusObj = statusEntries?.[0]?.status as { status?: string | null } | undefined;
+          if (statusObj?.status) {
+            statusText = statusObj.status;
+          }
         } catch {
           // Status privacy settings may restrict retrieval
         }
@@ -48,24 +50,13 @@ export function registerContactTools(server: McpServer): void {
         }
       }
 
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(
-              {
-                jid: targetJid,
-                name: contact?.name || null,
-                notifyName: contact?.notifyName || null,
-                statusText: statusText || null,
-                profilePictureUrl: profilePictureUrl || null,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
+      return jsonToolResult({
+        jid: targetJid,
+        name: contact?.name || null,
+        notifyName: contact?.notifyName || null,
+        statusText: statusText || null,
+        profilePictureUrl: profilePictureUrl || null,
+      });
     }
   );
 }

@@ -1,23 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { baileysClient } from "../../core/baileys.js";
+import { jsonToolResult, runToolAction, toolErrorResult } from "./response.js";
 
 export function registerAuthTools(server: McpServer): void {
   server.tool(
     "get_connection_status",
     "Returns current WhatsApp connection state ('connected', 'connecting', 'qr_ready', 'disconnected', 'logged_out'), active pairing code / QR availability, and connected user info.",
     {},
-    async () => {
-      const status = baileysClient.getStatus();
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(status, null, 2),
-          },
-        ],
-      };
-    }
+    async () => jsonToolResult(baileysClient.getStatus())
   );
 
   server.tool(
@@ -28,32 +19,15 @@ export function registerAuthTools(server: McpServer): void {
         .string()
         .describe("Your WhatsApp phone number including country code with digits only (e.g. '15551234567' or '6281234567890')"),
     },
-    async ({ phoneNumber }) => {
-      try {
+    async ({ phoneNumber }) =>
+      runToolAction("Failed to request pairing code", async () => {
         const code = await baileysClient.requestPairingCode(phoneNumber);
         return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                {
-                  success: true,
-                  pairingCode: code,
-                  message: `Enter code ${code} on your phone under WhatsApp -> Linked Devices -> Link with Phone Number.`,
-                },
-                null,
-                2
-              ),
-            },
-          ],
+          success: true,
+          pairingCode: code,
+          message: `Enter code ${code} on your phone under WhatsApp -> Linked Devices -> Link with Phone Number.`,
         };
-      } catch (err: any) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Failed to request pairing code: ${err.message}` }],
-        };
-      }
-    }
+      })
   );
 
   server.tool(
@@ -64,21 +38,11 @@ export function registerAuthTools(server: McpServer): void {
     },
     async ({ confirm }) => {
       if (!confirm) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: "Logout cancelled: confirm must be set to true." }],
-        };
+        return toolErrorResult("Logout cancelled", new Error("confirm must be set to true."));
       }
 
       await baileysClient.logout();
-      return {
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify({ success: true, message: "Logged out and credentials cleared." }, null, 2),
-          },
-        ],
-      };
+      return jsonToolResult({ success: true, message: "Logged out and credentials cleared." });
     }
   );
 }
