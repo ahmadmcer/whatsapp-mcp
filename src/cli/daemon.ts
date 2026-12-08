@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execSync } from "node:child_process";
-import { PATHS, PACKAGE_ROOT } from "../config/env.js";
+import { CONFIG, PATHS, PACKAGE_ROOT } from "../config/env.js";
+import { DAEMON } from "../config/constants.js";
 
 export interface DaemonInfo {
   pid: number;
@@ -11,13 +12,83 @@ export interface DaemonInfo {
   apiKeySet: boolean;
 }
 
+interface HealthResponse {
+  uptime?: number;
+  pid?: number;
+  whatsapp?: {
+    status?: string;
+    user?: { phoneNumber?: string } | null;
+  };
+}
+
+function resolveClientHost(host: string): string {
+  return host === "0.0.0.0" ? "127.0.0.1" : host;
+}
+
+function formatUptime(uptimeSec: number): string {
+  const hours = Math.floor(uptimeSec / 3600);
+  const minutes = Math.floor((uptimeSec % 3600) / 60);
+  const seconds = uptimeSec % 60;
+  return `${hours}h ${minutes}m ${seconds}s`;
+}
+
+async function probeHealth(host: string, port: number): Promise<HealthResponse | null> {
+  const healthUrl = `http://${resolveClientHost(host)}:${port}/health`;
+  try {
+    const res = await fetch(healthUrl, {
+      signal: AbortSignal.timeout(DAEMON.HEALTH_CHECK_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as HealthResponse;
+  } catch {
+    return null;
+  }
+}
+
+function printEndpointDetails(params: {
+  title: string;
+  pid: number | string;
+  host: string;
+  port: number;
+  uptimeSec?: number;
+  whatsappStatus?: string;
+  whatsappPhone?: string;
+  includePaths?: boolean;
+  apiKeySet?: boolean;
+}): void {
+  const clientHost = resolveClientHost(params.host);
+  console.log(`\x1b[32m${params.title}\x1b[0m`);
+  console.log(`  PID:             ${params.pid}`);
+  if (params.uptimeSec !== undefined) {
+    console.log(`  Uptime:          ${formatUptime(params.uptimeSec)}`);
+  }
+  console.log(`  Host:            ${params.host}`);
+  console.log(`  Port:            ${params.port}`);
+  console.log(`  Streamable HTTP: http://${clientHost}:${params.port}/mcp`);
+  console.log(`  SSE Endpoint:    http://${clientHost}:${params.port}/sse`);
+  console.log(`  Health Check:    http://${clientHost}:${params.port}/health`);
+  if (params.whatsappStatus) {
+    console.log(`  WhatsApp Status: ${params.whatsappStatus}`);
+  }
+  if (params.whatsappPhone) {
+    console.log(`  WhatsApp User:   ${params.whatsappPhone}`);
+  }
+  if (params.apiKeySet) {
+    console.log("  Security:        API Key / Bearer token authentication enabled");
+  }
+  if (params.includePaths) {
+    console.log(`  Log File:        ${PATHS.LOG_FILE}`);
+    console.log(`  PID File:        ${PATHS.PID_FILE}`);
+  }
+}
+
 export function isProcessAlive(pid: number): boolean {
   if (!pid || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch (err: any) {
-    return err.code === "EPERM";
+  } catch (err: unknown) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -35,10 +106,7 @@ export function readPidFile(): DaemonInfo | null {
 }
 
 export function writePidFile(data: DaemonInfo): void {
-  const dir = path.dirname(PATHS.PID_FILE);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
+  fs.mkdirSync(path.dirname(PATHS.PID_FILE), { recursive: true });
   fs.writeFileSync(PATHS.PID_FILE, JSON.stringify(data, null, 2), "utf-8");
 }
 
@@ -62,21 +130,14 @@ export async function startDaemon(options: {
     console.log(
       `\x1b[33mWhatsApp MCP daemon is already running (PID: ${existing.pid}) on http://${existing.host}:${existing.port}\x1b[0m`
     );
-    console.log(`To check status: whatsapp-mcp status`);
-    console.log(`To stop daemon:  whatsapp-mcp stop`);
+    console.log("To check status: whatsapp-mcp status");
+    console.log("To stop daemon:  whatsapp-mcp stop");
     return;
   }
 
-  // Remove stale PID file if any
   removePidFile();
+  fs.mkdirSync(path.dirname(PATHS.LOG_FILE), { recursive: true });
 
-  // Ensure logs directory exists
-  const logsDir = path.dirname(PATHS.LOG_FILE);
-  if (!fs.existsSync(logsDir)) {
-    fs.mkdirSync(logsDir, { recursive: true });
-  }
-
-  // Find the compiled entry script
   let entryScript = path.join(PACKAGE_ROOT, "dist", "index.js");
   if (!fs.existsSync(entryScript)) {
     entryScript = path.resolve(process.argv[1]);
@@ -92,8 +153,9 @@ export async function startDaemon(options: {
     options.host,
   ];
 
-  if (options.apiKey && options.apiKey.trim().length > 0) {
-    childArgs.push("--api-key", options.apiKey.trim());
+  const trimmedKey = options.apiKey?.trim();
+  if (trimmedKey) {
+    childArgs.push("--api-key", trimmedKey);
   }
 
   const child = spawn(process.execPath, childArgs, {
@@ -108,53 +170,39 @@ export async function startDaemon(options: {
     process.exit(1);
   }
 
-  // Save PID file
   writePidFile({
     pid: child.pid,
     port: options.port,
     host: options.host,
     startedAt: Date.now(),
-    apiKeySet: Boolean(options.apiKey && options.apiKey.trim().length > 0),
+    apiKeySet: Boolean(trimmedKey),
   });
 
   child.unref();
-
   console.log(`Starting WhatsApp MCP server daemon (PID: ${child.pid})...`);
 
-  // Wait and poll /health endpoint to verify startup
-  const checkHost = options.host === "0.0.0.0" ? "127.0.0.1" : options.host;
-  const healthUrl = `http://${checkHost}:${options.port}/health`;
   let started = false;
-
-  for (let i = 0; i < 15; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    try {
-      const res = await fetch(healthUrl);
-      if (res.ok) {
-        started = true;
-        break;
-      }
-    } catch {
-      // Continue polling
+  for (let i = 0; i < DAEMON.STARTUP_POLL_ATTEMPTS; i++) {
+    await new Promise((resolve) => setTimeout(resolve, DAEMON.STARTUP_POLL_INTERVAL_MS));
+    if (await probeHealth(options.host, options.port)) {
+      started = true;
+      break;
     }
   }
 
   if (started) {
-    console.log(`\x1b[32m✔ WhatsApp MCP daemon is active and running in background!\x1b[0m`);
-    console.log(`  PID:             ${child.pid}`);
-    console.log(`  Host:            ${options.host}`);
-    console.log(`  Port:            ${options.port}`);
-    console.log(`  Streamable HTTP: http://${checkHost}:${options.port}/mcp`);
-    console.log(`  SSE:             http://${checkHost}:${options.port}/sse`);
-    console.log(`  Health Check:    ${healthUrl}`);
-    console.log(`  Log File:        ${PATHS.LOG_FILE}`);
-    if (options.apiKey) {
-      console.log(`  Security:        API Key / Bearer token authentication enabled`);
-    }
+    printEndpointDetails({
+      title: "✔ WhatsApp MCP daemon is active and running in background!",
+      pid: child.pid,
+      host: options.host,
+      port: options.port,
+      includePaths: true,
+      apiKeySet: Boolean(trimmedKey),
+    });
     console.log("");
     console.log("Commands:");
-    console.log(`  Check status:    whatsapp-mcp status`);
-    console.log(`  Stop daemon:     whatsapp-mcp stop`);
+    console.log("  Check status:    whatsapp-mcp status");
+    console.log("  Stop daemon:     whatsapp-mcp stop");
   } else {
     console.log(
       `\x1b[33mDaemon process spawned (PID: ${child.pid}), but health check did not respond yet.\x1b[0m`
@@ -173,9 +221,7 @@ export async function stopDaemon(): Promise<void> {
   const { pid } = existing;
   if (!isProcessAlive(pid)) {
     removePidFile();
-    console.log(
-      `Cleaned up stale PID file (process with PID ${pid} was no longer running).`
-    );
+    console.log(`Cleaned up stale PID file (process with PID ${pid} was no longer running).`);
     return;
   }
 
@@ -191,14 +237,14 @@ export async function stopDaemon(): Promise<void> {
     } else {
       process.kill(pid, "SIGTERM");
     }
-  } catch (err: any) {
-    console.error(`Failed to terminate process ${pid}: ${err.message}`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`Failed to terminate process ${pid}: ${message}`);
   }
 
-  // Poll until process is gone or timeout
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < DAEMON.STOP_POLL_ATTEMPTS; i++) {
     if (!isProcessAlive(pid)) break;
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, DAEMON.STOP_POLL_INTERVAL_MS));
   }
 
   removePidFile();
@@ -209,37 +255,21 @@ export async function getDaemonStatus(customPort?: number, customHost?: string):
   const existing = readPidFile();
 
   if (!existing) {
-    // If no PID file, probe default port in case server is managed by PM2, Docker, or external runner
-    const probePort = customPort || 3000;
+    const probePort = customPort || CONFIG.DEFAULT_PORT;
     const probeHost = customHost || "127.0.0.1";
-    const healthUrl = `http://${probeHost}:${probePort}/health`;
+    const health = await probeHealth(probeHost, probePort);
 
-    try {
-      const res = await fetch(healthUrl);
-      if (res.ok) {
-        const data = (await res.json()) as any;
-        const uptimeSec = data.uptime || 0;
-        const hours = Math.floor(uptimeSec / 3600);
-        const minutes = Math.floor((uptimeSec % 3600) / 60);
-        const seconds = uptimeSec % 60;
-        const uptimeStr = `${hours}h ${minutes}m ${seconds}s`;
-
-        console.log("\x1b[32mWhatsApp MCP Server Status: ACTIVE (Managed via PM2 / Service)\x1b[0m");
-        console.log(`  PID:             ${data.pid || "external"}`);
-        console.log(`  Uptime:          ${uptimeStr}`);
-        console.log(`  Host:            ${probeHost}`);
-        console.log(`  Port:            ${probePort}`);
-        console.log(`  Streamable HTTP: http://${probeHost}:${probePort}/mcp`);
-        console.log(`  SSE Endpoint:    http://${probeHost}:${probePort}/sse`);
-        console.log(`  Health Check:    ${healthUrl}`);
-        console.log(`  WhatsApp Status: ${data.whatsapp?.status || "unknown"}`);
-        if (data.whatsapp?.user?.phoneNumber) {
-          console.log(`  WhatsApp User:   ${data.whatsapp.user.phoneNumber}`);
-        }
-        return;
-      }
-    } catch {
-      // Server not reachable
+    if (health) {
+      printEndpointDetails({
+        title: "WhatsApp MCP Server Status: ACTIVE (Managed via PM2 / Service)",
+        pid: health.pid ?? "external",
+        host: probeHost,
+        port: probePort,
+        uptimeSec: health.uptime ?? 0,
+        whatsappStatus: health.whatsapp?.status || "unknown",
+        whatsappPhone: health.whatsapp?.user?.phoneNumber,
+      });
+      return;
     }
 
     console.log("\x1b[33mWhatsApp MCP daemon is NOT running.\x1b[0m");
@@ -248,48 +278,34 @@ export async function getDaemonStatus(customPort?: number, customHost?: string):
     return;
   }
 
-  const { pid, port, host, startedAt } = existing;
+  const { pid, port, host, startedAt, apiKeySet } = existing;
   const targetPort = customPort || port;
   const targetHost = customHost || host;
-  const checkHost = targetHost === "0.0.0.0" ? "127.0.0.1" : targetHost;
-  const healthUrl = `http://${checkHost}:${targetPort}/health`;
 
   if (!isProcessAlive(pid)) {
     console.log(`\x1b[31mWhatsApp MCP daemon process (PID: ${pid}) is NOT alive.\x1b[0m`);
-    console.log(`Stale PID file detected. Run 'whatsapp-mcp stop' to clean up.`);
+    console.log("Stale PID file detected. Run 'whatsapp-mcp stop' to clean up.");
     return;
   }
 
-  try {
-    const res = await fetch(healthUrl);
-    if (res.ok) {
-      const data = (await res.json()) as any;
-      const uptimeSec = data.uptime || Math.floor((Date.now() - startedAt) / 1000);
-      const hours = Math.floor(uptimeSec / 3600);
-      const minutes = Math.floor((uptimeSec % 3600) / 60);
-      const seconds = uptimeSec % 60;
-      const uptimeStr = `${hours}h ${minutes}m ${seconds}s`;
-
-      console.log("\x1b[32mWhatsApp MCP Daemon Status: ACTIVE\x1b[0m");
-      console.log(`  PID:             ${pid}`);
-      console.log(`  Uptime:          ${uptimeStr}`);
-      console.log(`  Host:            ${targetHost}`);
-      console.log(`  Port:            ${targetPort}`);
-      console.log(`  Streamable HTTP: http://${checkHost}:${targetPort}/mcp`);
-      console.log(`  SSE Endpoint:    http://${checkHost}:${targetPort}/sse`);
-      console.log(`  Health Check:    ${healthUrl}`);
-      console.log(`  WhatsApp Status: ${data.whatsapp?.status || "unknown"}`);
-      if (data.whatsapp?.user?.phoneNumber) {
-        console.log(`  WhatsApp User:   ${data.whatsapp.user.phoneNumber}`);
-      }
-      console.log(`  Log File:        ${PATHS.LOG_FILE}`);
-      console.log(`  PID File:        ${PATHS.PID_FILE}`);
-      return;
-    }
-  } catch {
-    // Health check unreachable
+  const health = await probeHealth(targetHost, targetPort);
+  if (health) {
+    printEndpointDetails({
+      title: "WhatsApp MCP Daemon Status: ACTIVE",
+      pid,
+      host: targetHost,
+      port: targetPort,
+      uptimeSec: health.uptime ?? Math.floor((Date.now() - startedAt) / 1000),
+      whatsappStatus: health.whatsapp?.status || "unknown",
+      whatsappPhone: health.whatsapp?.user?.phoneNumber,
+      includePaths: true,
+      apiKeySet,
+    });
+    return;
   }
 
-  console.log(`\x1b[33mWhatsApp MCP daemon process (PID: ${pid}) is running, but HTTP endpoint is unreachable.\x1b[0m`);
+  console.log(
+    `\x1b[33mWhatsApp MCP daemon process (PID: ${pid}) is running, but HTTP endpoint is unreachable.\x1b[0m`
+  );
   console.log(`Check logs: ${PATHS.LOG_FILE}`);
 }
