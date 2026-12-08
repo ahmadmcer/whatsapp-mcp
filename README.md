@@ -297,6 +297,16 @@ npm test
 
 ---
 
+## Documentation & Contributing
+
+- [Changelog](CHANGELOG.md) — Version history based on Semantic Versioning 2.0.0 and Keep a Changelog 1.1.0
+- [Contributing Guide](CONTRIBUTING.md) — Local setup, testing gates, and commit guidelines
+- [Security Policy](SECURITY.md) & [STRIDE Threat Model](docs/security/2026-11-06-whatsapp-mcp-security.md) — Reporting vulnerabilities and deployment hardening
+- [Code of Conduct](CODE_OF_CONDUCT.md) — Community participation standards
+- [Architecture Decision Records](docs/adr/0002-daemon-first-http-architecture.md) — Daemon-First HTTP and [SQLite Storage](docs/adr/0001-sqlite-storage-and-transport-architecture.md)
+
+---
+
 ## License
 
-MIT © [Ahmad](https://github.com/ahmadmcer)
+[MIT](LICENSE) © [Ahmad](https://github.com/ahmadmcer)

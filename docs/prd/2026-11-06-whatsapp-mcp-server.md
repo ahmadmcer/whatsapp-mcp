@@ -3,7 +3,7 @@
 - **Status**: Approved
 - **Author**: Engineering Team
 - **Date**: 2026-11-06
-- **Target Release**: v1.0.3
+- **Target Release**: v1.1.0
 
 ---
 
