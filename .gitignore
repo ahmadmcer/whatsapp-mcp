@@ -15,9 +15,10 @@ data/
 *.db-wal
 *.db-shm
 
-# Logs
+# Logs & runtime state
 logs/
 *.log
+*.pid
 
 # Environment variables
 .env

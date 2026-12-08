@@ -19,9 +19,10 @@
     "login": "tsx src/cli/login.ts",
     "status": "node dist/index.js status",
     "stop": "node dist/index.js stop",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepublishOnly": "npm run build && npm test"
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "repository": {
     "type": "git",
