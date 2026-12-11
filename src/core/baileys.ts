@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   type AnyMessageContent,
+  type BaileysEventMap,
   type Contact,
   type GroupMetadata,
   type WAMessage,
@@ -19,13 +20,19 @@ import {
   normalizeWhatsAppMessage,
 } from "./whatsapp/message-parser.js";
 import { initDatabase } from "../db/database.js";
-import { ChatsRepository } from "../db/chats.repo.js";
-import { MessagesRepository } from "../db/messages.repo.js";
-import { ContactsRepository } from "../db/contacts.repo.js";
+import { ChatsRepository, type ChatRecord } from "../db/chats.repo.js";
+import { MessagesRepository, type MessageRecord } from "../db/messages.repo.js";
+import { ContactsRepository, type ContactRecord } from "../db/contacts.repo.js";
 import { GroupsRepository, type GroupMetadataRecord } from "../db/groups.repo.js";
 import { isGroupJid, jidToPhoneNumber, toJid } from "../utils/jid.js";
 import { RECONNECT } from "../config/constants.js";
 import { logger } from "../utils/logger.js";
+
+const HISTORY_SYNC_CHUNK_SIZE = 500;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 export type ConnectionStatus =
   | "disconnected"
@@ -73,6 +80,7 @@ export class BaileysClient extends EventEmitter {
   private userInfo: UserSessionInfo | null = null;
   private reconnectAttempts = 0;
   private isExplicitStop = false;
+  private historySyncQueue: Promise<void> = Promise.resolve();
 
   public readonly db: Database = initDatabase();
   public readonly chatsRepo = new ChatsRepository(this.db);
@@ -143,6 +151,7 @@ export class BaileysClient extends EventEmitter {
       }
     }
 
+    await this.historySyncQueue;
     this.setStatus("disconnected");
   }
 
@@ -248,40 +257,30 @@ export class BaileysClient extends EventEmitter {
     });
 
     sock.ev.on("messages.upsert", ({ messages }) => {
-      for (const msg of messages) {
-        this.processIncomingMessage(msg);
+      if (messages.length === 0) return;
+      if (messages.length === 1) {
+        this.processIncomingMessage(messages[0]);
+        return;
       }
+      this.db.transaction((batch: WAMessage[]) => {
+        for (const msg of batch) {
+          this.processIncomingMessage(msg);
+        }
+      })(messages);
     });
 
-    sock.ev.on("messaging-history.set", ({ chats, contacts, messages, isLatest }) => {
+    sock.ev.on("messaging-history.set", (payload) => {
       logger.info(
         {
-          chatsCount: chats.length,
-          contactsCount: contacts.length,
-          messagesCount: messages.length,
-          isLatest,
+          chatsCount: payload.chats.length,
+          contactsCount: payload.contacts.length,
+          messagesCount: payload.messages.length,
+          isLatest: payload.isLatest,
         },
         "Received history sync from WhatsApp"
       );
 
-      for (const chat of chats) {
-        if (!chat.id) continue;
-        this.chatsRepo.upsertChat({
-          jid: chat.id,
-          name: chat.name || undefined,
-          unreadCount: chat.unreadCount ?? 0,
-          lastMessageTimestamp: Number(chat.conversationTimestamp || 0) * 1000 || 0,
-          isGroup: isGroupJid(chat.id),
-          isArchived: Boolean(chat.archived),
-          isPinned: Boolean(chat.pinned),
-        });
-      }
-
-      this.upsertContacts(contacts);
-
-      for (const msg of messages) {
-        this.processIncomingMessage(msg);
-      }
+      this.enqueueHistorySync(() => this.persistHistorySync(payload));
     });
 
     sock.ev.on("contacts.upsert", (contacts) => {
@@ -327,6 +326,7 @@ export class BaileysClient extends EventEmitter {
       }
     }
 
+    await this.historySyncQueue;
     const { clearAuth } = await loadAuthState();
     clearAuth();
     this.userInfo = null;
@@ -495,16 +495,115 @@ export class BaileysClient extends EventEmitter {
     return `https://chat.whatsapp.com/${code}`;
   }
 
+  private enqueueHistorySync(task: () => Promise<void>): void {
+    this.historySyncQueue = this.historySyncQueue
+      .then(task)
+      .catch((err) => {
+        logger.error({ err }, "Failed persisting WhatsApp history sync");
+      });
+  }
+
+  private async persistInChunks<T>(
+    items: readonly T[],
+    chunkSize: number,
+    persistBatch: (batch: T[]) => void
+  ): Promise<void> {
+    for (let i = 0; i < items.length; i += chunkSize) {
+      if (this.isExplicitStop) return;
+      persistBatch(items.slice(i, i + chunkSize));
+      if (i + chunkSize < items.length) {
+        await yieldToEventLoop();
+      }
+    }
+  }
+
+  /**
+   * Persists history sync payloads in chunked SQLite transactions while yielding
+   * between chunks so HTTP/MCP requests and WhatsApp heartbeats stay responsive.
+   */
+  public async persistHistorySync(
+    payload: Pick<
+      BaileysEventMap["messaging-history.set"],
+      "chats" | "contacts" | "messages" | "isLatest"
+    >
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const { chats, contacts, messages, isLatest } = payload;
+
+    await this.persistInChunks(chats, HISTORY_SYNC_CHUNK_SIZE, (chunk) => {
+      const records: ChatRecord[] = [];
+      for (const chat of chunk) {
+        if (!chat.id) continue;
+        records.push({
+          jid: chat.id,
+          name: chat.name || undefined,
+          unreadCount: chat.unreadCount ?? 0,
+          lastMessageTimestamp: Number(chat.conversationTimestamp || 0) * 1000 || 0,
+          isGroup: isGroupJid(chat.id),
+          isArchived: Boolean(chat.archived),
+          isPinned: Boolean(chat.pinned),
+        });
+      }
+      this.chatsRepo.upsertChatsBatch(records);
+    });
+
+    if (this.isExplicitStop) return;
+    await this.persistInChunks(contacts, HISTORY_SYNC_CHUNK_SIZE, (chunk) => {
+      this.upsertContacts(chunk);
+    });
+
+    if (this.isExplicitStop) return;
+    await this.persistInChunks(messages, HISTORY_SYNC_CHUNK_SIZE, (chunk) => {
+      const messageRecords: MessageRecord[] = [];
+      const chatLatestTimestamps = new Map<string, number>();
+
+      for (const msg of chunk) {
+        const record = normalizeWhatsAppMessage(msg);
+        if (!record) continue;
+        messageRecords.push(record);
+
+        const prevTs = chatLatestTimestamps.get(record.chatJid) ?? 0;
+        if (record.timestamp > prevTs) {
+          chatLatestTimestamps.set(record.chatJid, record.timestamp);
+        }
+      }
+
+      this.messagesRepo.upsertMessagesBatch(messageRecords);
+      if (chatLatestTimestamps.size > 0) {
+        const timestampUpdates = Array.from(chatLatestTimestamps, ([jid, timestamp]) => ({
+          jid,
+          timestamp,
+        }));
+        this.chatsRepo.ensureChatTimestampsBatch(timestampUpdates);
+      }
+    });
+
+    if (!this.isExplicitStop) {
+      logger.info(
+        {
+          chatsCount: chats.length,
+          contactsCount: contacts.length,
+          messagesCount: messages.length,
+          isLatest,
+          durationMs: Date.now() - startedAt,
+        },
+        "Completed history sync persistence"
+      );
+    }
+  }
+
   private upsertContacts(contacts: Contact[]): void {
+    const records: ContactRecord[] = [];
     for (const contact of contacts) {
       if (!contact.id) continue;
-      this.contactsRepo.upsertContact({
+      records.push({
         jid: contact.id,
         name: contact.name || undefined,
         notifyName: contact.notify || undefined,
         verifiedName: contact.verifiedName || undefined,
       });
     }
+    this.contactsRepo.upsertContactsBatch(records);
   }
 
   private processIncomingMessage(msg: WAMessage): void {
