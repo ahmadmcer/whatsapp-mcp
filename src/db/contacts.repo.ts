@@ -1,4 +1,4 @@
-import type { Database } from "better-sqlite3";
+import type { Database, Statement } from "better-sqlite3";
 import { LIMITS } from "../config/constants.js";
 import { clampLimit } from "./database.js";
 
@@ -26,10 +26,11 @@ interface ContactRow {
 }
 
 export class ContactsRepository {
-  constructor(private db: Database) {}
+  private readonly upsertStmt: Statement;
+  private readonly getStmt: Statement;
 
-  upsertContact(contact: ContactRecord): void {
-    const stmt = this.db.prepare(`
+  constructor(private db: Database) {
+    this.upsertStmt = this.db.prepare(`
       INSERT INTO contacts (jid, name, notify_name, verified_name, status_text, updated_at)
       VALUES (@jid, @name, @notifyName, @verifiedName, @statusText, @updatedAt)
       ON CONFLICT(jid) DO UPDATE SET
@@ -40,20 +41,36 @@ export class ContactsRepository {
         updated_at = excluded.updated_at
     `);
 
-    stmt.run({
+    this.getStmt = this.db.prepare("SELECT * FROM contacts WHERE jid = ?");
+  }
+
+  private runUpsert(contact: ContactRecord, now: number): void {
+    this.upsertStmt.run({
       jid: contact.jid,
       name: contact.name ?? null,
       notifyName: contact.notifyName ?? null,
       verifiedName: contact.verifiedName ?? null,
       statusText: contact.statusText ?? null,
-      updatedAt: contact.updatedAt ?? Date.now(),
+      updatedAt: contact.updatedAt ?? now,
     });
   }
 
+  upsertContact(contact: ContactRecord): void {
+    this.runUpsert(contact, Date.now());
+  }
+
+  upsertContactsBatch(contacts: ContactRecord[]): void {
+    if (contacts.length === 0) return;
+    const now = Date.now();
+    this.db.transaction((items: ContactRecord[]) => {
+      for (const contact of items) {
+        this.runUpsert(contact, now);
+      }
+    })(contacts);
+  }
+
   getContact(jid: string): ContactRecord | null {
-    const row = this.db.prepare("SELECT * FROM contacts WHERE jid = ?").get(jid) as
-      | ContactRow
-      | undefined;
+    const row = this.getStmt.get(jid) as ContactRow | undefined;
     return row ? this.mapRow(row) : null;
   }
 

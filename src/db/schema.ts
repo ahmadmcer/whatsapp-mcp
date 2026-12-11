@@ -1,4 +1,4 @@
-export const SCHEMA_SQL = `
+export const BASE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS chats (
   jid TEXT PRIMARY KEY,
   name TEXT,
@@ -47,30 +47,37 @@ CREATE TABLE IF NOT EXISTS groups_metadata (
   participants_json TEXT,
   updated_at INTEGER NOT NULL
 );
+`;
 
--- Full text search on messages
+export const FTS_SCHEMA_SQL = `
+-- External-content full-text search on messages (rowid-linked for O(log N) updates/deletes)
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-  message_id UNINDEXED,
-  chat_jid UNINDEXED,
-  text_content
+  text_content,
+  content='messages',
+  content_rowid='rowid'
 );
 
--- Triggers to maintain FTS index
+-- Triggers to maintain external-content FTS5 index
 CREATE TRIGGER IF NOT EXISTS trg_messages_ai AFTER INSERT ON messages
 BEGIN
-  INSERT INTO messages_fts(message_id, chat_jid, text_content)
-  VALUES (new.id, new.chat_jid, coalesce(new.text_content, ''));
+  INSERT INTO messages_fts(rowid, text_content)
+  VALUES (new.rowid, coalesce(new.text_content, ''));
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_messages_ad AFTER DELETE ON messages
 BEGIN
-  DELETE FROM messages_fts WHERE message_id = old.id AND chat_jid = old.chat_jid;
+  INSERT INTO messages_fts(messages_fts, rowid, text_content)
+  VALUES ('delete', old.rowid, coalesce(old.text_content, ''));
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE ON messages
+CREATE TRIGGER IF NOT EXISTS trg_messages_au AFTER UPDATE OF text_content ON messages
+WHEN coalesce(old.text_content, '') IS NOT coalesce(new.text_content, '')
 BEGIN
-  DELETE FROM messages_fts WHERE message_id = old.id AND chat_jid = old.chat_jid;
-  INSERT INTO messages_fts(message_id, chat_jid, text_content)
-  VALUES (new.id, new.chat_jid, coalesce(new.text_content, ''));
+  INSERT INTO messages_fts(messages_fts, rowid, text_content)
+  VALUES ('delete', old.rowid, coalesce(old.text_content, ''));
+  INSERT INTO messages_fts(rowid, text_content)
+  VALUES (new.rowid, coalesce(new.text_content, ''));
 END;
 `;
+
+export const SCHEMA_SQL = `${BASE_SCHEMA_SQL}\n${FTS_SCHEMA_SQL}`;

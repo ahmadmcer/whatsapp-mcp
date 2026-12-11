@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import DatabaseConstructor from "better-sqlite3";
 import { initDatabase } from "../../src/db/database.js";
 import { ChatsRepository } from "../../src/db/chats.repo.js";
 import { MessagesRepository } from "../../src/db/messages.repo.js";
@@ -132,6 +133,146 @@ describe("SQLite Database & Repositories", () => {
       const searchResults = messagesRepo.searchMessages("apples");
       expect(searchResults).toHaveLength(1);
       expect(searchResults[0].id).toBe("msg-apple");
+    });
+
+    it("updates external-content FTS5 index when message text changes and ignores identical re-upserts", () => {
+      const chatJid = "user1@s.whatsapp.net";
+      const record = {
+        id: "msg-edit-1",
+        chatJid,
+        senderJid: chatJid,
+        timestamp: 2000,
+        fromMe: false,
+        messageType: "text",
+        textContent: "initial pineapple draft",
+        rawPayload: '{"k":1}',
+      };
+      messagesRepo.upsertMessage(record);
+      expect(messagesRepo.searchMessages("pineapple")).toHaveLength(1);
+
+      // Identical re-upsert keeps FTS intact
+      messagesRepo.upsertMessage({ ...record });
+      expect(messagesRepo.searchMessages("pineapple")).toHaveLength(1);
+
+      // Updated textContent replaces FTS entry
+      messagesRepo.upsertMessage({
+        ...record,
+        textContent: "revised mango message",
+      });
+      expect(messagesRepo.searchMessages("pineapple")).toHaveLength(0);
+      const updated = messagesRepo.searchMessages("mango");
+      expect(updated).toHaveLength(1);
+      expect(updated[0].id).toBe("msg-edit-1");
+    });
+
+    it("supports batch upserts and ensures chat timestamps without inflating unread counts", () => {
+      chatsRepo.upsertChatsBatch([
+        {
+          jid: "chat1@s.whatsapp.net",
+          name: "Chat One",
+          unreadCount: 1,
+          lastMessageTimestamp: 1000,
+          isGroup: false,
+        },
+      ]);
+
+      messagesRepo.upsertMessagesBatch([
+        {
+          id: "b1",
+          chatJid: "chat1@s.whatsapp.net",
+          senderJid: "chat1@s.whatsapp.net",
+          timestamp: 1500,
+          fromMe: false,
+          messageType: "text",
+          textContent: "batch message one",
+        },
+        {
+          id: "b2",
+          chatJid: "120363999@g.us",
+          senderJid: "member@s.whatsapp.net",
+          timestamp: 2500,
+          fromMe: false,
+          messageType: "text",
+          textContent: "batch group message",
+        },
+      ]);
+
+      chatsRepo.ensureChatTimestampsBatch([
+        { jid: "chat1@s.whatsapp.net", timestamp: 1500 },
+        { jid: "120363999@g.us", timestamp: 2500 },
+      ]);
+
+      const chat1 = chatsRepo.getChat("chat1@s.whatsapp.net");
+      expect(chat1?.unreadCount).toBe(1);
+      expect(chat1?.name).toBe("Chat One");
+      expect(chat1?.lastMessageTimestamp).toBe(1500);
+
+      const groupChat = chatsRepo.getChat("120363999@g.us");
+      expect(groupChat?.isGroup).toBe(true);
+      expect(groupChat?.unreadCount).toBe(0);
+      expect(groupChat?.lastMessageTimestamp).toBe(2500);
+
+      expect(messagesRepo.searchMessages("batch")).toHaveLength(2);
+    });
+
+    it("migrates legacy standalone messages_fts schema to external-content FTS5", () => {
+      const legacyPath = path.join(
+        os.tmpdir(),
+        `test-wa-legacy-${Date.now()}-${Math.random().toString(36).substring(7)}.db`
+      );
+      const legacyDb = new DatabaseConstructor(legacyPath);
+      legacyDb.exec(`
+        CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, unread_count INTEGER DEFAULT 0, last_message_timestamp INTEGER DEFAULT 0, is_group INTEGER DEFAULT 0, is_archived INTEGER DEFAULT 0, is_pinned INTEGER DEFAULT 0, updated_at INTEGER NOT NULL);
+        CREATE TABLE messages (id TEXT NOT NULL, chat_jid TEXT NOT NULL, sender_jid TEXT NOT NULL, timestamp INTEGER NOT NULL, from_me INTEGER DEFAULT 0, message_type TEXT DEFAULT 'text', text_content TEXT, media_path TEXT, media_mime TEXT, raw_payload TEXT, status TEXT DEFAULT 'received', PRIMARY KEY (chat_jid, id));
+        CREATE TABLE contacts (jid TEXT PRIMARY KEY, name TEXT, notify_name TEXT, verified_name TEXT, status_text TEXT, updated_at INTEGER NOT NULL);
+        CREATE TABLE groups_metadata (jid TEXT PRIMARY KEY, subject TEXT NOT NULL, description TEXT, owner_jid TEXT, creation_timestamp INTEGER, participants_json TEXT, updated_at INTEGER NOT NULL);
+        CREATE VIRTUAL TABLE messages_fts USING fts5(message_id UNINDEXED, chat_jid UNINDEXED, text_content);
+        CREATE TRIGGER trg_messages_ai AFTER INSERT ON messages BEGIN
+          INSERT INTO messages_fts(message_id, chat_jid, text_content) VALUES (new.id, new.chat_jid, coalesce(new.text_content, ''));
+        END;
+        CREATE TRIGGER trg_messages_ad AFTER DELETE ON messages BEGIN
+          DELETE FROM messages_fts WHERE message_id = old.id AND chat_jid = old.chat_jid;
+        END;
+        CREATE TRIGGER trg_messages_au AFTER UPDATE ON messages BEGIN
+          DELETE FROM messages_fts WHERE message_id = old.id AND chat_jid = old.chat_jid;
+          INSERT INTO messages_fts(message_id, chat_jid, text_content) VALUES (new.id, new.chat_jid, coalesce(new.text_content, ''));
+        END;
+        INSERT INTO messages (id, chat_jid, sender_jid, timestamp, from_me, message_type, text_content, status)
+        VALUES ('leg-1', 'u@s.whatsapp.net', 'u@s.whatsapp.net', 1234, 0, 'text', 'legacy searchable phrase', 'received');
+      `);
+      legacyDb.close();
+
+      const migratedDb = initDatabase(legacyPath);
+      try {
+        const ftsSchema = migratedDb
+          .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts'")
+          .get() as { sql: string };
+        expect(ftsSchema.sql).toContain("content='messages'");
+
+        const migratedRepo = new MessagesRepository(migratedDb);
+        const hits = migratedRepo.searchMessages("searchable");
+        expect(hits).toHaveLength(1);
+        expect(hits[0].id).toBe("leg-1");
+
+        migratedRepo.upsertMessage({
+          id: "leg-1",
+          chatJid: "u@s.whatsapp.net",
+          senderJid: "u@s.whatsapp.net",
+          timestamp: 1234,
+          fromMe: false,
+          messageType: "text",
+          textContent: "updated post-migration phrase",
+        });
+        expect(migratedRepo.searchMessages("searchable")).toHaveLength(0);
+        expect(migratedRepo.searchMessages("post-migration")).toHaveLength(1);
+      } finally {
+        migratedDb.close();
+        for (const suffix of ["", "-wal", "-shm"]) {
+          if (fs.existsSync(`${legacyPath}${suffix}`)) {
+            fs.unlinkSync(`${legacyPath}${suffix}`);
+          }
+        }
+      }
     });
   });
 

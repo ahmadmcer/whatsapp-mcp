@@ -1,5 +1,6 @@
-import type { Database } from "better-sqlite3";
+import type { Database, Statement } from "better-sqlite3";
 import { LIMITS } from "../config/constants.js";
+import { isGroupJid } from "../utils/jid.js";
 import { clampLimit } from "./database.js";
 
 export interface ChatRecord {
@@ -11,6 +12,11 @@ export interface ChatRecord {
   isArchived?: boolean;
   isPinned?: boolean;
   updatedAt?: number;
+}
+
+export interface ChatTimestampUpdate {
+  jid: string;
+  timestamp: number;
 }
 
 export interface ListChatsOptions {
@@ -31,10 +37,13 @@ interface ChatRow {
 }
 
 export class ChatsRepository {
-  constructor(private db: Database) {}
+  private readonly upsertStmt: Statement;
+  private readonly ensureTimestampStmt: Statement;
+  private readonly getStmt: Statement;
+  private readonly markReadStmt: Statement;
 
-  upsertChat(chat: ChatRecord): void {
-    const stmt = this.db.prepare(`
+  constructor(private db: Database) {
+    this.upsertStmt = this.db.prepare(`
       INSERT INTO chats (jid, name, unread_count, last_message_timestamp, is_group, is_archived, is_pinned, updated_at)
       VALUES (@jid, @name, @unreadCount, @lastMessageTimestamp, @isGroup, @isArchived, @isPinned, @updatedAt)
       ON CONFLICT(jid) DO UPDATE SET
@@ -47,7 +56,23 @@ export class ChatsRepository {
         updated_at = excluded.updated_at
     `);
 
-    stmt.run({
+    this.ensureTimestampStmt = this.db.prepare(`
+      INSERT INTO chats (jid, unread_count, last_message_timestamp, is_group, updated_at)
+      VALUES (@jid, 0, @timestamp, @isGroup, @updatedAt)
+      ON CONFLICT(jid) DO UPDATE SET
+        last_message_timestamp = MAX(chats.last_message_timestamp, excluded.last_message_timestamp),
+        updated_at = excluded.updated_at
+      WHERE excluded.last_message_timestamp > chats.last_message_timestamp
+    `);
+
+    this.getStmt = this.db.prepare("SELECT * FROM chats WHERE jid = ?");
+    this.markReadStmt = this.db.prepare(
+      "UPDATE chats SET unread_count = 0, updated_at = ? WHERE jid = ?"
+    );
+  }
+
+  private runUpsert(chat: ChatRecord, now: number): void {
+    this.upsertStmt.run({
       jid: chat.jid,
       name: chat.name ?? null,
       unreadCount: chat.unreadCount ?? 0,
@@ -55,12 +80,41 @@ export class ChatsRepository {
       isGroup: chat.isGroup ? 1 : 0,
       isArchived: chat.isArchived ? 1 : 0,
       isPinned: chat.isPinned ? 1 : 0,
-      updatedAt: chat.updatedAt ?? Date.now(),
+      updatedAt: chat.updatedAt ?? now,
     });
   }
 
+  upsertChat(chat: ChatRecord): void {
+    this.runUpsert(chat, Date.now());
+  }
+
+  upsertChatsBatch(chats: ChatRecord[]): void {
+    if (chats.length === 0) return;
+    const now = Date.now();
+    this.db.transaction((items: ChatRecord[]) => {
+      for (const chat of items) {
+        this.runUpsert(chat, now);
+      }
+    })(chats);
+  }
+
+  ensureChatTimestampsBatch(updates: ChatTimestampUpdate[]): void {
+    if (updates.length === 0) return;
+    const now = Date.now();
+    this.db.transaction((items: ChatTimestampUpdate[]) => {
+      for (const item of items) {
+        this.ensureTimestampStmt.run({
+          jid: item.jid,
+          timestamp: item.timestamp,
+          isGroup: isGroupJid(item.jid) ? 1 : 0,
+          updatedAt: now,
+        });
+      }
+    })(updates);
+  }
+
   getChat(jid: string): ChatRecord | null {
-    const row = this.db.prepare("SELECT * FROM chats WHERE jid = ?").get(jid) as ChatRow | undefined;
+    const row = this.getStmt.get(jid) as ChatRow | undefined;
     return row ? this.mapRow(row) : null;
   }
 
@@ -92,7 +146,7 @@ export class ChatsRepository {
   }
 
   markChatRead(jid: string): void {
-    this.db.prepare("UPDATE chats SET unread_count = 0, updated_at = ? WHERE jid = ?").run(Date.now(), jid);
+    this.markReadStmt.run(Date.now(), jid);
   }
 
   private mapRow(row: ChatRow): ChatRecord {
