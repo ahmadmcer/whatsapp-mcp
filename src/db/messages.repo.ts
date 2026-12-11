@@ -1,4 +1,4 @@
-import type { Database } from "better-sqlite3";
+import type { Database, Statement } from "better-sqlite3";
 import { LIMITS } from "../config/constants.js";
 import { clampLimit } from "./database.js";
 
@@ -48,10 +48,14 @@ interface MessageRow {
 }
 
 export class MessagesRepository {
-  constructor(private db: Database) {}
+  private readonly upsertStmt: Statement;
+  private readonly getStmt: Statement;
+  private readonly getRawStmt: Statement;
+  private readonly beforeStmt: Statement;
+  private readonly afterStmt: Statement;
 
-  upsertMessage(msg: MessageRecord): void {
-    const stmt = this.db.prepare(`
+  constructor(private db: Database) {
+    this.upsertStmt = this.db.prepare(`
       INSERT INTO messages (
         id, chat_jid, sender_jid, timestamp, from_me, message_type, text_content, media_path, media_mime, raw_payload, status
       )
@@ -66,9 +70,36 @@ export class MessagesRepository {
         media_mime = COALESCE(excluded.media_mime, messages.media_mime),
         raw_payload = COALESCE(excluded.raw_payload, messages.raw_payload),
         status = excluded.status
+      WHERE
+        messages.timestamp IS NOT excluded.timestamp
+        OR messages.message_type IS NOT excluded.message_type
+        OR COALESCE(excluded.text_content, messages.text_content) IS NOT messages.text_content
+        OR COALESCE(excluded.media_path, messages.media_path) IS NOT messages.media_path
+        OR COALESCE(excluded.media_mime, messages.media_mime) IS NOT messages.media_mime
+        OR COALESCE(excluded.raw_payload, messages.raw_payload) IS NOT messages.raw_payload
+        OR messages.status IS NOT excluded.status
     `);
 
-    stmt.run({
+    this.getStmt = this.db.prepare("SELECT * FROM messages WHERE chat_jid = ? AND id = ?");
+    this.getRawStmt = this.db.prepare(
+      "SELECT raw_payload FROM messages WHERE chat_jid = ? AND id = ?"
+    );
+    this.beforeStmt = this.db.prepare(`
+      SELECT * FROM messages
+      WHERE chat_jid = ? AND timestamp <= ? AND id != ?
+      ORDER BY timestamp DESC
+      LIMIT ?
+    `);
+    this.afterStmt = this.db.prepare(`
+      SELECT * FROM messages
+      WHERE chat_jid = ? AND timestamp >= ? AND id != ?
+      ORDER BY timestamp ASC
+      LIMIT ?
+    `);
+  }
+
+  private runUpsert(msg: MessageRecord): void {
+    this.upsertStmt.run({
       id: msg.id,
       chatJid: msg.chatJid,
       senderJid: msg.senderJid,
@@ -83,17 +114,26 @@ export class MessagesRepository {
     });
   }
 
+  upsertMessage(msg: MessageRecord): void {
+    this.runUpsert(msg);
+  }
+
+  upsertMessagesBatch(messages: MessageRecord[]): void {
+    if (messages.length === 0) return;
+    this.db.transaction((items: MessageRecord[]) => {
+      for (const msg of items) {
+        this.runUpsert(msg);
+      }
+    })(messages);
+  }
+
   getMessage(chatJid: string, id: string): MessageRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM messages WHERE chat_jid = ? AND id = ?")
-      .get(chatJid, id) as MessageRow | undefined;
+    const row = this.getStmt.get(chatJid, id) as MessageRow | undefined;
     return row ? this.mapRow(row) : null;
   }
 
   getRawMessage(chatJid: string, id: string): string | null {
-    const row = this.db
-      .prepare("SELECT raw_payload FROM messages WHERE chat_jid = ? AND id = ?")
-      .get(chatJid, id) as { raw_payload: string | null } | undefined;
+    const row = this.getRawStmt.get(chatJid, id) as { raw_payload: string | null } | undefined;
     return row?.raw_payload ?? null;
   }
 
@@ -139,27 +179,19 @@ export class MessagesRepository {
       return { targetMessage: null, beforeMessages: [], afterMessages: [] };
     }
 
-    const beforeRows = this.db
-      .prepare(
-        `
-      SELECT * FROM messages
-      WHERE chat_jid = ? AND timestamp <= ? AND id != ?
-      ORDER BY timestamp DESC
-      LIMIT ?
-    `
-      )
-      .all(chatJid, target.timestamp, target.id, boundedSize) as MessageRow[];
+    const beforeRows = this.beforeStmt.all(
+      chatJid,
+      target.timestamp,
+      target.id,
+      boundedSize
+    ) as MessageRow[];
 
-    const afterRows = this.db
-      .prepare(
-        `
-      SELECT * FROM messages
-      WHERE chat_jid = ? AND timestamp >= ? AND id != ?
-      ORDER BY timestamp ASC
-      LIMIT ?
-    `
-      )
-      .all(chatJid, target.timestamp, target.id, boundedSize) as MessageRow[];
+    const afterRows = this.afterStmt.all(
+      chatJid,
+      target.timestamp,
+      target.id,
+      boundedSize
+    ) as MessageRow[];
 
     return {
       targetMessage: target,
@@ -170,12 +202,12 @@ export class MessagesRepository {
 
   searchMessages(query: string, options: SearchMessagesOptions = {}): MessageRecord[] {
     const limit = clampLimit(options.limit, LIMITS.DEFAULT_SEARCH_LIMIT, LIMITS.MAX_SEARCH_LIMIT);
-    const cleanedQuery = query.replace(/[^\w\s]/gi, "").trim();
+    const cleanedQuery = query.replace(/[^\w\s]/gi, " ").replace(/\s+/g, " ").trim();
     if (!cleanedQuery) return [];
 
     let sql = `
       SELECT m.* FROM messages m
-      JOIN messages_fts fts ON m.id = fts.message_id AND m.chat_jid = fts.chat_jid
+      JOIN messages_fts fts ON m.rowid = fts.rowid
       WHERE messages_fts MATCH ?
     `;
     const params: unknown[] = [`${cleanedQuery}*`];

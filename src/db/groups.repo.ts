@@ -1,4 +1,4 @@
-import type { Database } from "better-sqlite3";
+import type { Database, Statement } from "better-sqlite3";
 
 export interface GroupParticipant {
   id: string;
@@ -26,10 +26,12 @@ interface GroupRow {
 }
 
 export class GroupsRepository {
-  constructor(private db: Database) {}
+  private readonly upsertStmt: Statement;
+  private readonly getStmt: Statement;
+  private readonly listStmt: Statement;
 
-  upsertGroup(group: GroupMetadataRecord): void {
-    const stmt = this.db.prepare(`
+  constructor(private db: Database) {
+    this.upsertStmt = this.db.prepare(`
       INSERT INTO groups_metadata (jid, subject, description, owner_jid, creation_timestamp, participants_json, updated_at)
       VALUES (@jid, @subject, @description, @ownerJid, @creationTimestamp, @participantsJson, @updatedAt)
       ON CONFLICT(jid) DO UPDATE SET
@@ -40,8 +42,12 @@ export class GroupsRepository {
         participants_json = excluded.participants_json,
         updated_at = excluded.updated_at
     `);
+    this.getStmt = this.db.prepare("SELECT * FROM groups_metadata WHERE jid = ?");
+    this.listStmt = this.db.prepare("SELECT * FROM groups_metadata ORDER BY subject ASC");
+  }
 
-    stmt.run({
+  upsertGroup(group: GroupMetadataRecord): void {
+    this.upsertStmt.run({
       jid: group.jid,
       subject: group.subject,
       description: group.description ?? null,
@@ -53,16 +59,12 @@ export class GroupsRepository {
   }
 
   getGroup(jid: string): GroupMetadataRecord | null {
-    const row = this.db.prepare("SELECT * FROM groups_metadata WHERE jid = ?").get(jid) as
-      | GroupRow
-      | undefined;
+    const row = this.getStmt.get(jid) as GroupRow | undefined;
     return row ? this.mapRow(row) : null;
   }
 
   listGroups(): GroupMetadataRecord[] {
-    const rows = this.db
-      .prepare("SELECT * FROM groups_metadata ORDER BY subject ASC")
-      .all() as GroupRow[];
+    const rows = this.listStmt.all() as GroupRow[];
     return rows.map((r) => this.mapRow(r));
   }
 
