@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-11
+
+### Changed
+
+- Migrated `messages_fts` to an external-content FTS5 virtual table (`content='messages'`, `content_rowid='rowid'`) with automatic startup schema migration, eliminating full-table FTS5 scans on message updates and reducing index storage duplication.
+- Cached SQLite prepared statements across repositories, added transaction-batched upserts, and processed `messaging-history.set` in chunked async batches (`500` records per transaction) with event-loop yields so MCP/HTTP endpoints and WhatsApp WebSocket keepalives remain responsive during large syncs.
+
+### Fixed
+
+- Fixed severe event-loop blocking and MCP request timeouts triggered when processing large WhatsApp history sync payloads containing tens of thousands of messages.
+- Fixed history sync message ingestion from inflating chat unread counts or overwriting chat display names with sender push names, and improved FTS5 query sanitization for hyphenated search terms.
+- Added bounded retry handling with exponential backoff for transient `EBUSY`/`EPERM` file lock errors during Baileys multi-file auth key and credential writes on Windows/OneDrive.
+
 ## [1.1.0] - 2026-12-08
 
 ### Added
@@ -68,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Persistent `~/.whatsapp-mcp/` data directory resolution when invoked via `npx` or global npm installs.
 - Strict `stdout` isolation redirecting `console.log`/`console.info` and structured Pino logs to `stderr` and `logs/whatsapp-mcp.log`.
 
-[Unreleased]: https://github.com/ahmadmcer/whatsapp-mcp/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/ahmadmcer/whatsapp-mcp/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/ahmadmcer/whatsapp-mcp/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/ahmadmcer/whatsapp-mcp/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/ahmadmcer/whatsapp-mcp/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/ahmadmcer/whatsapp-mcp/compare/v1.0.0...v1.0.1
